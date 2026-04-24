@@ -1,0 +1,84 @@
+@Component
+@ConfigurationProperties("client.external-service")
+class ExternalServiceClientConnectionProperties {
+    lateinit var url: String
+    lateinit var token: String
+    var timeout: Long = 3000
+    var retryCount: Int = 2(configured by env)
+}
+
+@Configuration
+class ExternalServiceClientConfiguration(
+    private val connProps: ExternalServiceClientConnectionProperties,
+    private val jacksonEncoder: Encoder,
+    private val jacksonDecoder: Decoder,
+    private val micrometerCapability: MicrometerCapability,
+    private val retryerCounterBuilder: RetryerCounterBuilder
+) {
+    @Bean
+    fun externalServiceApi() = Feign.builder()
+        .requestInterceptor { template -> template.header("X-External-Service-Token", connProps.token) }
+        .client(DefaultApacheClientBuilder.defaultClient())
+        .addCapability(micrometerCapability)
+        .retryer(
+            RetryerStatisticWrapper(
+                retryerCounterBuilder.build("externalServiceApi"),
+                Retryer.Default(300, TimeUnit.SECONDS.toMillis(1), connProps.retryCount)
+            )
+        )
+        .encoder(jacksonEncoder)
+        .decoder(jacksonDecoder)
+        .decode404()
+        .logger(Slf4jLogger(ExternalServiceApi::class.java))
+        .options(
+            Request.Options(
+                connProps.timeout,
+                TimeUnit.MILLISECONDS,
+                connProps.timeout,
+                TimeUnit.MILLISECONDS,
+                true
+            )
+        )
+        .target(ExternalServiceApi::class.java, connProps.url)!!
+}
+
+
+class DefaultApacheClientBuilder {
+    companion object {
+        fun defaultClient(
+            maxConnectionsPerRoute: Int = 20,
+            maxConnectionsTotal: Int = 20
+        ) = ApacheHttpClient(
+            HttpClientBuilder
+                .create()
+                .setMaxConnPerRoute(maxConnectionsPerRoute)
+                .setMaxConnTotal(maxConnectionsTotal)
+                .setConnectionReuseStrategy(NoConnectionReuseStrategy())
+                .build()
+        )
+    }
+}
+
+class RetryerStatisticWrapper(
+    private val counter: Counter,
+    private val retryer: Retryer
+) : Retryer {
+
+    override fun continueOrPropagate(e: RetryableException) {
+        try {
+            counter.increment()
+        } catch (e: Exception) {
+            LOG.error("Ошибка при увеличении счетчика ретраев", e)
+        }
+        LOG.info("Повторная попытка выполнения запроса ${e.localizedMessage}", e)
+        retryer.continueOrPropagate(e)
+    }
+
+    override fun clone(): Retryer {
+        return RetryerStatisticWrapper(counter, retryer.clone())
+    }
+
+    companion object {
+        private val LOG = KotlinLogging.logger { }
+    }
+}
